@@ -15,6 +15,7 @@ guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部�
 | 最近上新 | 页脚「最近上新」/ 首页「最近上新」区块 | `GET /api/videos?sort=new` |
 | 当前最热 | 页脚「热门推荐」/ 首页「热播短剧」 | `GET /api/videos?sort=hot` |
 | 排行榜 | 导航「排行榜」 | `GET /api/ranks/hot` |
+| #都市 等 46 个标签 | 网页 `/tag/<slug>/` 标签页 | `GET /api/videos/tag/<标签中文名>` |
 
 核对依据：`sort=hot` 前三条 = `12 / 2833 / 117`，与首页「热播短剧」区块 SSR 的 `data-track-item-id` 完全一致；`is_original=1&sort=new` 的前几条 = `21399 / 21398 / 21396`，与首页「黄果原创」区块一致。
 
@@ -41,6 +42,36 @@ guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部�
 
 `<route>` 是类目的 `route` 字段（`ai-duanju`、`ai-manju`…），不是数字 `id`。
 
+## 标签频道（1.4.0 新增）
+
+网页的 `/tag/<slug>/` 每个标签一个页面，模块用频道 tab 一一对应，共 46 个：
+
+- 短剧题材 25 个（乡村/荒岛/校园/都市/游戏/古风/娱乐圈/丧尸/大女主/超能力/现代/职场/犯罪/医院/恐怖/脑洞/大男主/复仇/民国/悬疑/宫廷/冒险/搞笑/街访/性转）
+- 短剧架空 12 个（系统/重生/末日/穿越/修仙/仙侠/奇幻/武侠/灵异/玄幻/科幻/异界）
+- 短剧男频 5 个（后宫/逆袭/赘婿/权谋/萌宅）
+- 短剧女频 4 个（霸总/豪门/甜宠/虐恋）
+
+频道名显示为 `#都市` 这种形式，排在基础频道之后。
+
+### 接口坑
+
+`GET /api/videos/tag/<tag>` 的 `<tag>` 必须是**标签中文名的 URL 编码**，不是 slug、也不是数字 id：
+
+| 写法 | 结果 |
+| --- | --- |
+| `/api/videos/tag/%E9%83%BD%E5%B8%82`（都市） | total=1044，44 页 ✅ |
+| `/api/videos/tag/dushi` | total=0 ❌ |
+| `/api/videos/tag/58` | total=0 ❌ |
+| `/api/videos?tag=dushi` / `?tag_id=58` | 空或 400 ❌ |
+
+分页用 `pagination.pages` 判断 `hasMore`，比「返回条数是否等于 size」可靠（末页刚好满 24 条会误判）。`sort` 只认 `hot`（默认）和 `new`。
+
+标签表来自 `GET /api/tags`，模块缓存 12 小时；拉不到时标签频道整体不出现，基础 7 个频道不受影响。
+
+### 未纳入的分类
+
+`/api/tags` 共 10 个分类约 161 个标签，模块只接了上面 4 个中性分类。剩下 `djll`（伦理）、`gyk`（共用库）、`appearance`、`play`、`changjing` 属成人向标签，没有做进频道 tab —— 站源本身 `adult: true`，App 侧已有分级门，再把这些堆成 tab 意义不大。
+
 ## 域名策略
 
 站点有两个轮换轴：**父域整体换**（`cauwveawp.cc` → 别的 `.cc`），**子域前缀每次随机**（`sfvq.` / `chpl4n.` …）。
@@ -61,7 +92,7 @@ guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部�
 
 `huangguo88.pages.dev` 等发布页的 HTML 是空壳，真正地址在 `publish.js` 里，而它只列了 `huangguoai.com`、`huangguoai.ai`、`huangguoai.pages.dev`、两个 cloudfront 域名，**没有 `.cc` 父域**。所以发布页发现不了新父域，只能人工补 `APEXES`。`huangguoai.com` / `.pages.dev` 本机实测 503，`hgai56.com` 直接空响应，也没法当兜底。
 
-### 封面是加密图床，必须声明 coverDecrypt（1.3.0 补）
+### 封面是加密图床，必须声明 coverDecrypt（1.3.0 补，1.4.0 不变）
 
 图床 `pic.bnghgs.cn` 返回的**不是图片**：`content-type: binary/octet-stream`，前 4 字节魔数是
 `093de3b1` 或 `4fe897`，字节数恒为 16 的倍数 —— 这是 AES 密文。宿主 `nativeIsCoverImage()`
@@ -93,18 +124,18 @@ md5 完全一致），所以去掉才能命中缓存。
 
 ## 安装
 
-1. 下载 `hg-duanju-1.3.0.zip`。
+1. 下载 `hg-duanju-1.4.0.zip`。
 2. 应用里 **我的 › 模块 › 手动 › 选择本地文件**，选这个 zip。
 3. 装好后在 **发现** 页切换站源到「黄果短剧」。
 
 ## 本地联调
 
 ```bash
-node tools/test-live.js          # 会真实访问站点，49 项断言
+node tools/test-live.js          # 会真实访问站点，61 项断言
 node tools/test-live.js 117      # 指定剧 ID 测详情与播放
 ```
 
-脚本用 curl 同步执行请求，模拟 goja 宿主的 `host.fetch` / `cacheGet` / `cacheSet`，会验证：冷启动域名发现 → 频道与网页导航一致 → 随机子域可用 → 缓存被污染能自动换 → 各频道列表 → 搜索/详情 → m3u8 可下载 → AES-128 密钥 16 字节 → 首个分片可下载 → 封面能解出真图片。
+脚本用 curl 同步执行请求，模拟 goja 宿主的 `host.fetch` / `cacheGet` / `cacheSet`，会验证：冷启动域名发现 → 频道与网页导航一致 → 随机子域可用 → 缓存被污染能自动换 → 各频道列表 → 搜索/详情 → m3u8 可下载 → AES-128 密钥 16 字节 → 首个分片可下载 → 46 个标签频道可翻页 → 封面能解出真图片。
 
 ## 实现要点
 
