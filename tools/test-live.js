@@ -184,6 +184,41 @@ if (!plainImage) {
   }
 }
 
+console.log("--- 标签频道（网页 /tag/<slug>/ 的对应实现）---");
+// 站点接口是 GET /api/videos/tag/<标签中文名>：传 slug 或数字 id 都返回空列表，
+// 传中文名才出数据。模块把短剧题材/架空/男频/女频四类标签做成频道 tab。
+const tagChannels = cats.filter((item) => item.id.indexOf("tag-") === 0);
+ok("生成了标签频道", tagChannels.length > 0, tagChannels.length + " 个");
+ok("标签频道命名带 #", tagChannels.length === 0 || tagChannels[0].name.indexOf("#") === 0, tagChannels[0] && tagChannels[0].name);
+ok(
+  "标签频道 id 合法",
+  tagChannels.every((item) => /^tag-[a-z0-9-]+$/.test(item.id)),
+  tagChannels.map((item) => item.id).slice(0, 5).join(",")
+);
+ok(
+  "基础频道顺序未被标签打乱",
+  cats[0].id === "" && cats[1].id === "original",
+  "首个频道 " + cats[0].id
+);
+const tagFirst = mod.catalogPage(1, "tag-dushi");
+ok("标签频道能出列表", tagFirst.items.length > 0, tagFirst.items.length + " 条");
+ok("标签频道 hasMore 正确", tagFirst.hasMore === true);
+ok(
+  "标签频道条目字段完整",
+  tagFirst.items.every((item) => item.sourceId && item.title && item.cover && item.cover.indexOf("auth_key") < 0)
+);
+const tagSecond = mod.catalogPage(2, "tag-dushi");
+ok(
+  "标签频道翻页不重复",
+  tagSecond.items.length > 0 && tagSecond.items[0].sourceId !== tagFirst.items[0].sourceId,
+  tagFirst.items[0].sourceId + " -> " + (tagSecond.items[0] && tagSecond.items[0].sourceId)
+);
+const tagLast = mod.catalogPage(44, "tag-dushi");
+ok("标签频道末页 hasMore 为 false", tagLast.hasMore === false, tagLast.items.length + " 条");
+ok("标签频道末页仍有内容", tagLast.items.length > 0);
+expectThrow("非法标签频道抛错", () => mod.catalogPage(1, "tag-nosuchslug"));
+ok("validCategory 接受标签频道", mod.validCategory("tag-dushi") === true);
+
 console.log("--- catalogPage(最近上新) ---");
 const newest = mod.catalogPage(1, "newest");
 ok("最近上新有内容", newest.items.length > 0, "条数=" + newest.items.length);
