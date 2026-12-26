@@ -61,20 +61,50 @@ guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部�
 
 `huangguo88.pages.dev` 等发布页的 HTML 是空壳，真正地址在 `publish.js` 里，而它只列了 `huangguoai.com`、`huangguoai.ai`、`huangguoai.pages.dev`、两个 cloudfront 域名，**没有 `.cc` 父域**。所以发布页发现不了新父域，只能人工补 `APEXES`。`huangguoai.com` / `.pages.dev` 本机实测 503，`hgai56.com` 直接空响应，也没法当兜底。
 
+### 封面是加密图床，必须声明 coverDecrypt（1.3.0 补）
+
+图床 `pic.bnghgs.cn` 返回的**不是图片**：`content-type: binary/octet-stream`，前 4 字节魔数是
+`093de3b1` 或 `4fe897`，字节数恒为 16 的倍数 —— 这是 AES 密文。宿主 `nativeIsCoverImage()`
+认不出图片魔数就判定「站源未返回有效海报」，App 里表现就是封面全白。
+
+解密参数是明文写在前端的，`/static/web/js/plugins/crypto-image-protocol.js` 里：
+
+```js
+window.CryptoImageProtocol = Object.freeze(
+  {"decryptEnabled": true, "decryptKey": "f5d965df75336270", "decryptIV": "97b60394abc2fbe1"}
+)
+```
+
+16 个 ASCII 字符即 16 字节，对应 **AES-128-CBC + PKCS7**。用 `openssl` 验过：
+
+```bash
+openssl aes-128-cbc -d -K 66356439363564663735333336323730 \
+  -iv 39376236303339346162633266626531 -in cover.bin -out cover.jpg
+file cover.jpg   # JPEG image data, 1086x1448
+```
+
+模块用 `api: 2` + `capabilities: ["coverDecrypt"]` 声明这个能力，导出的
+`coverDecrypt(address)` 返回 `{type:"aes-cbc", key, iv, padding:"pkcs7"}`（key/iv 用十六进制）。
+宿主只在字节认不出图片时才回调它，明文图不受影响。
+
+顺带把封面 URL 上的 `auth_key=<过期时间>-0-0-<签名>` 剥掉了：同一张图每次请求签名都不同，
+会让宿主封面缓存键永远失效、每次重下。实测图床并不校验它（带签名与去签名拿到的字节
+md5 完全一致），所以去掉才能命中缓存。
+
 ## 安装
 
-1. 下载 `hg-duanju-1.2.0.zip`。
+1. 下载 `hg-duanju-1.3.0.zip`。
 2. 应用里 **我的 › 模块 › 手动 › 选择本地文件**，选这个 zip。
 3. 装好后在 **发现** 页切换站源到「黄果短剧」。
 
 ## 本地联调
 
 ```bash
-node tools/test-live.js          # 会真实访问站点，45 项断言
+node tools/test-live.js          # 会真实访问站点，49 项断言
 node tools/test-live.js 117      # 指定剧 ID 测详情与播放
 ```
 
-脚本用 curl 同步执行请求，模拟 goja 宿主的 `host.fetch` / `cacheGet` / `cacheSet`，会验证：冷启动域名发现 → 频道与网页导航一致 → 随机子域可用 → 缓存被污染能自动换 → 各频道列表 → 搜索/详情 → m3u8 可下载 → AES-128 密钥 16 字节 → 首个分片可下载。
+脚本用 curl 同步执行请求，模拟 goja 宿主的 `host.fetch` / `cacheGet` / `cacheSet`，会验证：冷启动域名发现 → 频道与网页导航一致 → 随机子域可用 → 缓存被污染能自动换 → 各频道列表 → 搜索/详情 → m3u8 可下载 → AES-128 密钥 16 字节 → 首个分片可下载 → 封面能解出真图片。
 
 ## 实现要点
 
@@ -83,6 +113,7 @@ node tools/test-live.js 117      # 指定剧 ID 测详情与播放
 - 播放地址有效期实测 ≥60 秒，交给 `host.prepareWebMedia` 重写播放列表并取密钥，不需要额外请求头。
 - 剧和分集的 `id` 会写进用户追剧/记录/下载，格式 `<模块>:<剧>:<集>`，发布后不能改。
 - 新上的剧 `total_episodes` 可能是 0，模块用 `episodes` 实际条数兜底。
+- 封面走 `coverDecrypt` 由宿主在本地解，模块不下载、不缓存图片本身。
 
 ## 许可
 
