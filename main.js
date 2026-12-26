@@ -1,4 +1,4 @@
-// 黄果短剧站源模块 v1.2
+// 黄果短剧站源模块 v1.3
 // 站点前后端分离，全部数据走 JSON 接口，不做 HTML 解析。
 // 频道体系对齐网页主导航（首页 / 黄果原创 / AI短剧 / AI漫剧 / 专题 / 排行榜）：
 //   首页        /api/videos?sort=hot                        （网页「热播短剧」区块同一套数据）
@@ -12,6 +12,9 @@
 //
 // 域名策略：站点在任意子域下都服务（通配 DNS + 通配站点），前缀每会话随机；
 // 父域会整体轮换。按「缓存 → 已知 → 各父域随机前缀」探测，6 小时内不再探。
+//
+// v1.3：图床改为 AES-128-CBC 密文输出，封面靠导出的 coverDecrypt 交给宿主本地解，
+// 同时剥掉封面 URL 上每次不同的 auth_key，让宿主封面缓存能命中。
 
 const SITE = {
   name: "黄果短剧",
@@ -213,6 +216,37 @@ function truncate(text, limit) {
   return characters.length <= limit ? value : characters.slice(0, limit).join("") + "...";
 }
 
+// 图床把封面输出成 AES-128-CBC 密文：content-type 是 binary/octet-stream，没有图片魔数，
+// 字节数恒为 16 的倍数。参数取自前端 /static/web/js/plugins/crypto-image-protocol.js
+// 里的 CryptoImageProtocol（decryptKey / decryptIV 是 16 个 ASCII 字符，这里转成十六进制给宿主）。
+// 宿主自己认不出图片时会回调本函数；明文图宿主直接按魔数收下，不会走到这里，所以规则只影响密文。
+const COVER_KEY_HEX = "66356439363564663735333336323730";
+const COVER_IV_HEX = "39376236303339346162633266626531";
+
+function coverDecrypt(address) {
+  if (String(address || "").indexOf("pic.bnghgs.cn") < 0) {
+    return null;
+  }
+  return {
+    type: "aes-cbc",
+    key: COVER_KEY_HEX,
+    iv: COVER_IV_HEX,
+    padding: "pkcs7",
+  };
+}
+
+// 封面 URL 带 auth_key=过期时间-0-0-签名，同一张图每次请求签名都不同，
+// 会让宿主的封面缓存键永远变新、每次都重下。实测图床并不校验它
+// （带签名与去掉签名拿到的字节 md5 完全一致），所以剥掉，缓存才能命中。
+function cleanCover(url) {
+  const raw = String(url || "");
+  if (raw.indexOf("pic.bnghgs.cn") < 0) {
+    return raw;
+  }
+  const cut = raw.indexOf("?");
+  return cut >= 0 ? raw.slice(0, cut) : raw;
+}
+
 function tagNames(row) {
   const names = [];
   const source = row.tag_links || row.tags || [];
@@ -247,7 +281,7 @@ function toDrama(row) {
     sourceId: sourceId,
     title: title,
     name: title,
-    cover: row.cover || "",
+    cover: cleanCover(row.cover),
     intro: intro,
     desc: intro,
     totalEpisode: episodes,
@@ -539,4 +573,5 @@ module.exports = {
   search: search,
   detail: detail,
   resolveMedia: resolveMedia,
+  coverDecrypt: coverDecrypt,
 };
