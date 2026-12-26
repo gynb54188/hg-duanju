@@ -1,4 +1,4 @@
-// 黄果短剧站源模块 v1.4
+// 黄果短剧站源模块 v1.5
 // 站点前后端分离，全部数据走 JSON 接口，不做 HTML 解析。
 // 频道体系对齐网页主导航（首页 / 黄果原创 / AI短剧 / AI漫剧 / 专题 / 排行榜）：
 //   首页        /api/videos?sort=hot                        （网页「热播短剧」区块同一套数据）
@@ -16,12 +16,15 @@
 // v1.3：图床改为 AES-128-CBC 密文输出，封面靠导出的 coverDecrypt 交给宿主本地解，
 //       同时剥掉封面 URL 上每次不同的 auth_key，让宿主封面缓存能命中。
 // v1.4：标签频道，网页 /tag/<slug>/ 的每个标签变成频道 tab。
+// v1.5：自动屏蔽「男同」标签的内容（站点前端没有这个开关，模块侧过滤）。
 
 const SITE = {
   name: "黄果短剧",
   userAgent:
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
   pageSize: 24,
+  // 接口多取一些，过滤掉屏蔽标签后再截到 pageSize，保证每页仍然是满的
+  fetchSize: 36,
   probeTimeoutMs: 5000,
 };
 
@@ -45,6 +48,12 @@ const PROBE_ATTEMPTS = 10;
 const TAG_CACHE_KEY = "tags-v1";
 const TAG_CACHE_TTL = 12 * 60 * 60 * 1000;
 const TAG_PREFIX = "tag-";
+
+// 屏蔽哪些标签的内容。站点前端没有「自动屏蔽」开关（main.js / home-tagrow.js /
+// home-hero.js 里都没有相关逻辑），只能在模块侧过滤。
+// 「男同」在 /api/tags 的 gyk（短剧共用库）分类下，slug=nantong，hot_score 168157，
+// 对应 /api/videos/tag/男同 共 315 部（全站 2509 部）。
+const BLOCKED_TAGS = ["男同"];
 
 // 频道顺序贴近网页：首页 → 黄果原创 → AI 类目（接口动态） → 最近上新 → 当前最热 → 排行榜
 const HEAD_CHANNELS = [
@@ -302,6 +311,46 @@ function toDrama(row) {
   return drama;
 }
 
+// 列表接口的 tags 是字符串数组（如 ["超能力","都市","奇幻"]），直接按名字命中
+function isBlocked(row) {
+  if (!row) {
+    return false;
+  }
+  const tags = row.tags || row.tag_links || [];
+  for (const entry of tags) {
+    const name = typeof entry === "string" ? entry : entry && entry.name;
+    if (name && BLOCKED_TAGS.indexOf(name) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 把原始 rows 转成剧集，跳过被屏蔽的，最多取 limit 条
+function pickDramas(rows, limit) {
+  const items = [];
+  for (const row of rows) {
+    if (isBlocked(row)) {
+      continue;
+    }
+    items.push(toDrama(row));
+    if (items.length >= limit) {
+      break;
+    }
+  }
+  return items;
+}
+
+// 有 pagination.pages 就用它判断，否则回退到「本页是否取满」
+function moreOf(data, page, count) {
+  const pagination = (data && data.pagination) || {};
+  const pages = Number(pagination.pages || 0);
+  if (pages > 0) {
+    return page < pages;
+  }
+  return count >= SITE.pageSize;
+}
+
 // 分集标题多数是剧情长句，只在是「第N集」这类短序号时采用，避免选集列表被长文本撑开
 function chapterTitle(episode) {
   const number = Number(episode.ep_num);
@@ -485,7 +534,7 @@ function rankList() {
   const rows = data.items || [];
   const list = [];
   for (const row of rows) {
-    if (!row || !row.video_id) {
+    if (!row || !row.video_id || isBlocked(row)) {
       continue;
     }
     const drama = toDrama({
@@ -513,15 +562,15 @@ function rankList() {
 
 function catalogPath(page, category) {
   if (category === "newest") {
-    return "/api/videos?sort=new&page=" + page + "&size=" + SITE.pageSize;
+    return "/api/videos?sort=new&page=" + page + "&size=" + SITE.fetchSize;
   }
   if (category === "original") {
-    return "/api/videos?is_original=1&sort=new&page=" + page + "&size=" + SITE.pageSize;
+    return "/api/videos?is_original=1&sort=new&page=" + page + "&size=" + SITE.fetchSize;
   }
   if (category === "" || category === "hottest") {
-    return "/api/videos?sort=hot&page=" + page + "&size=" + SITE.pageSize;
+    return "/api/videos?sort=hot&page=" + page + "&size=" + SITE.fetchSize;
   }
-  return "/api/videos/category/" + encodeURIComponent(category) + "?sort=hot&page=" + page + "&size=" + SITE.pageSize;
+  return "/api/videos/category/" + encodeURIComponent(category) + "?sort=hot&page=" + page + "&size=" + SITE.fetchSize;
 }
 
 function catalogPage(page, category) {
@@ -537,16 +586,10 @@ function catalogPage(page, category) {
       throw new Error(SITE.name + "标签不存在，请刷新频道");
     }
     const tagPath =
-      "/api/videos/tag/" + encodeURIComponent(tag) + "?page=" + page + "&size=" + SITE.pageSize;
+      "/api/videos/tag/" + encodeURIComponent(tag) + "?page=" + page + "&size=" + SITE.fetchSize;
     const tagData = callApi(tagPath) || {};
-    const tagRows = tagData.items || [];
-    const tagItems = [];
-    for (const row of tagRows) {
-      tagItems.push(toDrama(row));
-    }
-    const pagination = tagData.pagination || {};
-    const pages = Number(pagination.pages || 0);
-    return { items: tagItems, hasMore: pages > 0 ? page < pages : tagItems.length >= SITE.pageSize };
+    const tagItems = pickDramas(tagData.items || [], SITE.pageSize);
+    return { items: tagItems, hasMore: moreOf(tagData, page, tagItems.length) };
   }
   if (category === "ranks") {
     const all = rankList();
@@ -557,12 +600,8 @@ function catalogPage(page, category) {
     };
   }
   const data = callApi(catalogPath(page, category)) || {};
-  const rows = data.items || [];
-  const items = [];
-  for (const row of rows) {
-    items.push(toDrama(row));
-  }
-  return { items: items, hasMore: items.length >= SITE.pageSize };
+  const items = pickDramas(data.items || [], SITE.pageSize);
+  return { items: items, hasMore: moreOf(data, page, items.length) };
 }
 
 function search(page, query) {
@@ -571,13 +610,9 @@ function search(page, query) {
     throw new Error(SITE.name + "搜索关键词无效");
   }
   const data =
-    callApi("/api/search?q=" + encodeURIComponent(query) + "&page=" + page + "&size=" + SITE.pageSize) || {};
-  const rows = data.items || [];
-  const items = [];
-  for (const row of rows) {
-    items.push(toDrama(row));
-  }
-  return { items: items, hasMore: items.length >= SITE.pageSize };
+    callApi("/api/search?q=" + encodeURIComponent(query) + "&page=" + page + "&size=" + SITE.fetchSize) || {};
+  const items = pickDramas(data.items || [], SITE.pageSize);
+  return { items: items, hasMore: moreOf(data, page, items.length) };
 }
 
 function detail(sourceId) {
