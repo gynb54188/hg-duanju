@@ -80,6 +80,12 @@ function loadModule() {
   return sandbox.exports;
 }
 
+function freshCache() {
+  delete cacheStore["base-v2"];
+  delete cacheStore["cats-v3"];
+  delete cacheStore["rank-hot"];
+}
+
 let pass = 0;
 let fail = 0;
 function ok(name, condition, detail) {
@@ -93,12 +99,23 @@ function ok(name, condition, detail) {
 }
 
 console.log("--- 冷启动：域名发现 ---");
-delete cacheStore["base-v2"];
+freshCache();
 const mod = loadModule();
 const cats = mod.categories();
-ok("分类数量 >= 3", cats.length >= 3);
-ok("分类 id 是 route 形式", cats.every((c) => /^[a-z0-9-]+$/.test(c.id)), JSON.stringify(cats));
-ok("锁定了基础域名并写入缓存", /^https:\/\/[a-z0-9.-]+$/.test(cacheStore["base-v2"] || ""), cacheStore["base-v2"]);
+ok("频道数量 >= 5", cats.length >= 5, JSON.stringify(cats.map((c) => c.name)));
+ok("锁定基础域名并写入缓存", /^https:\/\/[a-z0-9.-]+$/.test(cacheStore["base-v2"] || ""), cacheStore["base-v2"]);
+
+console.log("--- 频道对齐网页主导航 ---");
+const names = cats.map((c) => c.name);
+const ids = cats.map((c) => c.id);
+ok("有「首页」", names.indexOf("首页") >= 0);
+ok("有「黄果原创」", names.indexOf("黄果原创") >= 0);
+ok("有「AI短剧」", names.indexOf("AI短剧") >= 0 && ids.indexOf("ai-duanju") >= 0);
+ok("有「AI漫剧」", names.indexOf("AI漫剧") >= 0 && ids.indexOf("ai-manju") >= 0);
+ok("有「最近上新」", names.indexOf("最近上新") >= 0);
+ok("有「排行榜」", names.indexOf("排行榜") >= 0);
+ok("首页排第一", ids[0] === "", ids.slice(0, 3).join(","));
+ok("下线类目已隐藏", ids.indexOf("ai-huanlian") < 0 && ids.indexOf("ai-mogai") < 0, ids.join(","));
 
 console.log("--- 通配子域可用性（模块的兜底依据）---");
 function randomPrefix() {
@@ -112,37 +129,56 @@ function randomPrefix() {
 }
 const randomHost = randomPrefix() + ".cauwveawp.cc";
 const randomProbe = curl("https://" + randomHost + "/api/site/categories/video");
-ok("随机子域也能返回分类", randomProbe.status === 200 && randomProbe.body.indexOf('"status":1') >= 0, randomHost);
+ok("随机子域也能返回类目", randomProbe.status === 200 && randomProbe.body.indexOf('"status":1') >= 0, randomHost);
 
 console.log("--- 缓存被污染时能自动换域名 ---");
 cacheStore["base-v2"] = "https://dead.invalid.example";
 const mod2 = loadModule();
-const cats2 = mod2.categories();
-ok("跳过死域名后仍拿到分类", cats2.length >= 3, "缓存被改写为 " + cacheStore["base-v2"]);
+const hottest2 = mod2.catalogPage(1, "hottest");
+ok("跳过死域名后仍拿到列表", hottest2.items.length > 0, "缓存已改写为 " + cacheStore["base-v2"]);
 
-console.log("--- catalogPage(全部) ---");
+console.log("--- catalogPage(首页) ---");
 const all = mod.catalogPage(1, "");
-ok("全部有内容", all.items.length > 0, "条数=" + all.items.length);
+ok("首页有内容", all.items.length > 0, "条数=" + all.items.length);
 ok("hasMore 为真", all.hasMore === true);
 ok("首条 id 前缀正确", all.items[0].id.startsWith("hg-duanju:"), all.items[0].id);
 ok("封面是 http(s)", /^https?:\/\//.test(all.items[0].cover), all.items[0].cover.slice(0, 60));
 ok("剧名非空", all.items[0].title.length > 0, all.items[0].title);
 
-console.log("--- catalogPage(分类) ---");
+console.log("--- catalogPage(最近上新) ---");
+const newest = mod.catalogPage(1, "newest");
+ok("最近上新有内容", newest.items.length > 0, "条数=" + newest.items.length);
+ok("与首页排序不同", newest.items[0].id !== all.items[0].id, "上新首条=" + newest.items[0].sourceId + " 首页首条=" + all.items[0].sourceId);
+
+console.log("--- catalogPage(黄果原创) ---");
+const original = mod.catalogPage(1, "original");
+ok("原创有内容", original.items.length > 0, "条数=" + original.items.length);
+ok("全部标原创", original.items.every((item) => (item.badge || "").indexOf("原创") >= 0), "首条=" + original.items[0].title);
+
+console.log("--- catalogPage(排行榜) ---");
+const ranks = mod.catalogPage(1, "ranks");
+ok("排行榜有内容", ranks.items.length >= 5, "条数=" + ranks.items.length);
+ok("带名次角标", /^No\.\d+$/.test(ranks.items[0].badge || ""), ranks.items[0].badge);
+ok("带热度文案", /指数|热度|播放/.test(ranks.items[0].intro || ""), ranks.items[0].intro);
+ok("第2页为空且 hasMore=false", mod.catalogPage(2, "ranks").items.length === 0 && mod.catalogPage(2, "ranks").hasMore === false);
+
+console.log("--- catalogPage(AI 类目) ---");
 let cat = null;
 let catId = "";
 for (const entry of cats) {
+  if (entry.id === "" || ["newest", "hottest", "original", "ranks"].indexOf(entry.id) >= 0) {
+    continue;
+  }
   const result = mod.catalogPage(1, entry.id);
   if (result.items.length > 0) {
     cat = result;
     catId = entry.id;
     break;
   }
-  console.log("      分类 " + entry.id + " 为空（接口标记已下线）");
 }
-ok("至少一个分类有内容", cat !== null, catId ? catId + " 条数=" + cat.items.length : "全部为空");
+ok("至少一个类目有内容", cat !== null, catId ? catId + " 条数=" + cat.items.length : "全部为空");
 if (cat) {
-  ok("分类条目 id 唯一", new Set(cat.items.map((item) => item.id)).size === cat.items.length);
+  ok("类目条目 id 唯一", new Set(cat.items.map((item) => item.id)).size === cat.items.length);
 }
 
 console.log("--- search ---");

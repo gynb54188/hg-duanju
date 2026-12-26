@@ -2,20 +2,46 @@
 
 guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部走 JSON 接口，模块里没有一条 HTML 正则。
 
+## 频道对齐网页
+
+模块的频道顺序照抄网页主导航，每个频道都有对应的真实接口，不是自己编的排序：
+
+| 模块频道 | 网页位置 | 数据源 |
+| --- | --- | --- |
+| 首页 | 首页「热播短剧」区块 | `GET /api/videos?sort=hot` |
+| 黄果原创 | 导航「黄果原创」/ 首页「黄果原创」区块 | `GET /api/videos?is_original=1&sort=new` |
+| AI短剧 | 导航「AI短剧」 | `GET /api/videos/category/ai-duanju` |
+| AI漫剧 | 导航「AI漫剧」 | `GET /api/videos/category/ai-manju` |
+| 最近上新 | 页脚「最近上新」/ 首页「最近上新」区块 | `GET /api/videos?sort=new` |
+| 当前最热 | 页脚「热门推荐」/ 首页「热播短剧」 | `GET /api/videos?sort=hot` |
+| 排行榜 | 导航「排行榜」 | `GET /api/ranks/hot` |
+
+核对依据：`sort=hot` 前三条 = `12 / 2833 / 117`，与首页「热播短剧」区块 SSR 的 `data-track-item-id` 完全一致；`is_original=1&sort=new` 的前几条 = `21399 / 21398 / 21396`，与首页「黄果原创」区块一致。
+
+### 几个坑
+
+- **类目接口给的是 4 条，但不能照抄。** `/api/site/categories/video` 返回 `ai-duanju`、`ai-manju`、`ai-huanlian`、`ai-mogai`，后两个已下线：点进去是 **HTTP 410 + `{"status":0,"msg":"内容已下线"}`**。网页导航也不显示它们。模块对每个类目先探一条，空的就跳过，结果缓存 12 小时。
+- **类目名要改。** 接口 `name` 是「短剧」「漫剧」，网页导航显示「AI短剧」「AI漫剧」，模块按网页显示。
+- **`sort` 参数只认 `hot` / `new`。** 传 `popular`、`xiaolan`、`watchings` 一律 `请求参数无效`。虽然 `/api/site/sorts/video` 会返回这 4 个 route，但实测 `popular`/`xiaolan`/`watchings` 三个都返回和 `hot` 同一批 id，没有区分度，所以不接。
+- **排行榜是整体一次返回。** `/api/ranks/hot` 直接给 20 条带 `rank` / `metric_label` / `metric_value` 的扁平数组，没有分页参数，模块本地切片、缓存 10 分钟，角标显示 `No.1`。
+- **专题不接。** `/api/topics` 是专辑级数据（15 部剧一个专题），没有 `<slug>/videos` 这类取剧列表的接口（404），硬接只能出空列表。
+
 ## 接口对照
 
 | 用途 | 接口 |
 | --- | --- |
-| 分类 | `GET /api/site/categories/video` |
-| 全部 | `GET /api/videos?sort=hot&page=&size=` |
-| 分类 | `GET /api/videos/category/<route>?sort=hot&page=&size=` |
+| 类目 | `GET /api/site/categories/video` |
+| 全部 / 排序 | `GET /api/videos?sort=hot\|new&page=&size=` |
+| 原创 | `GET /api/videos?is_original=1&sort=new&page=&size=` |
+| 类目列表 | `GET /api/videos/category/<route>?sort=hot&page=&size=` |
 | 搜索 | `GET /api/search?q=&page=&size=` |
-| 详情 | `GET /api/videos/<id>`（含 `episodes`） |
+| 排行榜 | `GET /api/ranks/hot` |
+| 详情 | `GET /api/videos/<id>`（含 `episodes`、`is_original`） |
 | 播放 | `POST /api/videos/<id>/episodes/<ep>/playback` → `streams.main`（m3u8，AES-128） |
 
-`<route>` 是分类的 `route` 字段（`ai-duanju`、`ai-manju`…），不是数字 `id`。
+`<route>` 是类目的 `route` 字段（`ai-duanju`、`ai-manju`…），不是数字 `id`。
 
-## 域名策略（v1.1）
+## 域名策略
 
 站点有两个轮换轴：**父域整体换**（`cauwveawp.cc` → 别的 `.cc`），**子域前缀每次随机**（`sfvq.` / `chpl4n.` …）。
 
@@ -24,7 +50,7 @@ guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部�
 1. **任意随机子域都能服务**（通配 DNS + 通配站点），`chpl4n.cauwveawp.cc/api/site/categories/video` 直接返回 200。所以前缀轮换打不死模块。
 2. **父域没有 A 记录**（`cauwveawp.cc` 裸域不解析），只能走子域。
 
-模块的探测顺序：宿主缓存 → `KNOWN_HOSTS` → 各父域 × 已知前缀（`sfvq`/`thu`）→ 各父域 × 随机前缀，第一个能返回 `status:1` 分类的锁定 6 小时；请求中途断连会丢掉缓存立即重探。
+模块的探测顺序：宿主缓存 → `KNOWN_HOSTS` → 各父域 × 已知前缀（`sfvq`/`thu`）→ 各父域 × 随机前缀，第一个能返回 `status:1` 类目的锁定 6 小时；请求中途断连会丢掉缓存立即重探。
 
 ### 换父域时改两处
 
@@ -37,25 +63,26 @@ guoapp（小果影视）站源模块，适配「黄果短剧」。数据全部�
 
 ## 安装
 
-1. 下载 `hg-duanju-1.1.0.zip`。
+1. 下载 `hg-duanju-1.2.0.zip`。
 2. 应用里 **我的 › 模块 › 手动 › 选择本地文件**，选这个 zip。
 3. 装好后在 **发现** 页切换站源到「黄果短剧」。
 
 ## 本地联调
 
 ```bash
-node tools/test-live.js          # 会真实访问站点，30 项断言
+node tools/test-live.js          # 会真实访问站点，45 项断言
 node tools/test-live.js 117      # 指定剧 ID 测详情与播放
 ```
 
-脚本用 curl 同步执行请求，模拟 goja 宿主的 `host.fetch` / `cacheGet` / `cacheSet`，会验证：冷启动域名发现 → 随机子域可用 → 缓存被污染能自动换 → 分类/搜索/详情 → m3u8 可下载 → AES-128 密钥 16 字节 → 首个分片可下载。
+脚本用 curl 同步执行请求，模拟 goja 宿主的 `host.fetch` / `cacheGet` / `cacheSet`，会验证：冷启动域名发现 → 频道与网页导航一致 → 随机子域可用 → 缓存被污染能自动换 → 各频道列表 → 搜索/详情 → m3u8 可下载 → AES-128 密钥 16 字节 → 首个分片可下载。
 
 ## 实现要点
 
-- 接口对下线的分类/剧返回 **HTTP 410 + `status: 0`「内容已下线」**，模块当空列表处理，不当故障。`AI换脸`、`AI魔改` 两个分类目前就是这个状态。
+- 接口对下线的类目/剧返回 **HTTP 410 + `status: 0`「内容已下线」**，模块当空列表处理，不当故障。
 - 分集标题大多是剧情长句，只在是「第 N 集」这类短序号时采用，避免选集列表被长文本撑开。
 - 播放地址有效期实测 ≥60 秒，交给 `host.prepareWebMedia` 重写播放列表并取密钥，不需要额外请求头。
 - 剧和分集的 `id` 会写进用户追剧/记录/下载，格式 `<模块>:<剧>:<集>`，发布后不能改。
+- 新上的剧 `total_episodes` 可能是 0，模块用 `episodes` 实际条数兜底。
 
 ## 许可
 
