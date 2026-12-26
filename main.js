@@ -1,19 +1,36 @@
-// 黄果短剧（cauwveawp.cc 镜像）站源模块
-// 站点是前后端分离的，全部数据走 JSON 接口，不用解析 HTML：
+// 黄果短剧站源模块 v1.1
+// 站点是前后端分离的，全部数据走 JSON 接口，不做 HTML 解析：
 //   /api/site/categories/video                    分类
 //   /api/videos?sort=hot&page=&size=              全部
 //   /api/videos/category/<route>?sort=hot&page=   分类（route 如 ai-duanju）
 //   /api/search?q=&page=&size=                    搜索
 //   /api/videos/<id>                              详情（含 episodes）
 //   POST /api/videos/<id>/episodes/<ep>/playback  播放地址（m3u8，AES-128）
+//
+// 域名策略：站点在任意子域下都能服务（通配 DNS + 通配站点），前缀每会话随机；
+// 父域会整体轮换。所以不写死某一个域名，而是按「缓存 → 已知 → 各父域随机前缀」顺序探测，
+// 第一个能返回分类的作为本次基础域名，并写入宿主缓存，6 小时内不再探测。
 
 const SITE = {
-  baseUrl: "https://sfvq.cauwveawp.cc",
   name: "黄果短剧",
   userAgent:
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
   pageSize: 24,
+  probeTimeoutMs: 5000,
 };
+
+// 已知可用站点（首选，实测可用）
+const KNOWN_HOSTS = ["https://sfvq.cauwveawp.cc"];
+
+// 父域列表：站点换父域时，在这里加一条，并在 manifest.json 的 hosts 加一条通配
+const APEXES = ["cauwveawp.cc", "lbvrhyir.cc", "xxbgwypx.cc", "ediayikma.cc", "agdkczeyx.cc"];
+
+// 每个父域先试这两个已知前缀，再试随机前缀（站点接受任意子域）
+const SEED_PREFIXES = ["sfvq", "thu"];
+
+const BASE_CACHE_KEY = "base-v2";
+const BASE_CACHE_TTL = 6 * 60 * 60 * 1000;
+const PROBE_ATTEMPTS = 10;
 
 // 接口拉不到分类时的兜底（route 取自站点分类表）
 const FALLBACK_CATEGORIES = [
@@ -23,14 +40,101 @@ const FALLBACK_CATEGORIES = [
   { id: "ai-mogai", name: "AI魔改" },
 ];
 
-function callApi(path, options) {
+let activeBase = "";
+
+function randomPrefix() {
+  const letters = "abcdefghijklmnopqrstuvwxyz";
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let out = letters.charAt(Math.floor(Math.random() * letters.length));
+  const length = 4 + Math.floor(Math.random() * 3);
+  for (let index = 1; index < length; index++) {
+    out += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return out;
+}
+
+function readCachedBase() {
+  try {
+    const raw = host.cacheGet(BASE_CACHE_KEY);
+    if (!raw) {
+      return "";
+    }
+    const value = typeof raw === "string" ? raw : String(raw);
+    return value.indexOf("https://") === 0 ? value : "";
+  } catch (failure) {
+    return "";
+  }
+}
+
+function writeCachedBase(base) {
+  try {
+    host.cacheSet(BASE_CACHE_KEY, base, BASE_CACHE_TTL);
+  } catch (failure) {
+    // 缓存失败不影响使用
+  }
+}
+
+function candidates() {
+  const list = [];
+  const push = (base) => {
+    if (base && list.indexOf(base) < 0) {
+      list.push(base);
+    }
+  };
+  push(readCachedBase());
+  for (const base of KNOWN_HOSTS) {
+    push(base);
+  }
+  for (const prefix of SEED_PREFIXES) {
+    for (const apex of APEXES) {
+      push("https://" + prefix + "." + apex);
+    }
+  }
+  for (const apex of APEXES) {
+    push("https://" + randomPrefix() + "." + apex);
+  }
+  return list;
+}
+
+function probe(base) {
+  try {
+    const response = host.fetch({
+      url: base + "/api/site/categories/video",
+      headers: { Accept: "application/json", "User-Agent": SITE.userAgent },
+      timeoutMs: SITE.probeTimeoutMs,
+    });
+    const payload = JSON.parse(response.body);
+    return !!(payload && payload.status === 1 && payload.data && payload.data.items);
+  } catch (failure) {
+    return false;
+  }
+}
+
+function resolveBase() {
+  if (activeBase) {
+    return activeBase;
+  }
+  const list = candidates();
+  const limit = Math.min(list.length, PROBE_ATTEMPTS);
+  for (let index = 0; index < limit; index++) {
+    if (probe(list[index])) {
+      activeBase = list[index];
+      writeCachedBase(activeBase);
+      host.log("使用站点 " + activeBase);
+      return activeBase;
+    }
+  }
+  throw new Error(SITE.name + "所有镜像都无法连接，请稍后重试或更新模块");
+}
+
+function requestJson(base, path, options) {
   options = options || {};
   const request = {
-    url: SITE.baseUrl + path,
+    url: base + path,
     method: options.method || "GET",
     headers: {
       Accept: "application/json",
-      Referer: SITE.baseUrl + "/",
+      Referer: base + "/",
       "User-Agent": SITE.userAgent,
     },
     timeoutMs: 15000,
@@ -41,7 +145,14 @@ function callApi(path, options) {
     request.body = options.body;
     request.headers["Content-Type"] = "application/json";
   }
-  const response = host.fetch(request);
+  let response = null;
+  try {
+    response = host.fetch(request);
+  } catch (failure) {
+    const error = new Error(SITE.name + "网络请求失败：" + (failure.message || ""));
+    error.network = true;
+    throw error;
+  }
   let payload = null;
   try {
     payload = JSON.parse(response.body);
@@ -60,6 +171,20 @@ function callApi(path, options) {
     throw new Error(SITE.name + message);
   }
   return payload.data;
+}
+
+function callApi(path, options) {
+  try {
+    return requestJson(resolveBase(), path, options);
+  } catch (failure) {
+    if (failure.network) {
+      // 当前域名失效，丢掉缓存换一个再试一次
+      activeBase = "";
+      writeCachedBase("");
+      return requestJson(resolveBase(), path, options);
+    }
+    throw failure;
+  }
 }
 
 function truncate(text, limit) {
@@ -131,7 +256,10 @@ function categories() {
     const data = callApi("/api/site/categories/video");
     items = data && data.items ? data.items : null;
   } catch (failure) {
-    host.log("分类接口失败，使用兜底列表：" + failure.message);
+    host.log("分类接口失败：" + failure.message);
+    if (!activeBase) {
+      return FALLBACK_CATEGORIES;
+    }
   }
   if (!items || items.length === 0) {
     return FALLBACK_CATEGORIES;
@@ -244,7 +372,7 @@ function resolveMedia(task) {
     throw new Error(SITE.name + "该集暂无可用播放地址");
   }
   // playlist 是 AES-128 加密的 m3u8，key 地址自带 auth_key，交给宿主重写与解密
-  return host.prepareWebMedia({ url: url, referer: SITE.baseUrl + "/" }, SITE.name);
+  return host.prepareWebMedia({ url: url, referer: resolveBase() + "/" }, SITE.name);
 }
 
 module.exports = {
