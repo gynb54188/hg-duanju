@@ -4,6 +4,7 @@ const { execSync } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const crypto = require("crypto");
 
 const UA =
   "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
@@ -144,6 +145,44 @@ ok("hasMore 为真", all.hasMore === true);
 ok("首条 id 前缀正确", all.items[0].id.startsWith("hg-duanju:"), all.items[0].id);
 ok("封面是 http(s)", /^https?:\/\//.test(all.items[0].cover), all.items[0].cover.slice(0, 60));
 ok("剧名非空", all.items[0].title.length > 0, all.items[0].title);
+
+console.log("--- 封面图（加密图床，必须能解出真图片）---");
+// 站点把封面放在 pic.bnghgs.cn 上以 AES-128-CBC 密文输出。
+// 只校验「是 http 地址」会漏掉这种问题：地址对、内容不是图，App 里就是一片空白。
+const coverUrl = all.items[0].cover;
+ok("封面地址已剥离 auth_key", coverUrl.indexOf("auth_key") < 0, coverUrl.slice(0, 70));
+const coverRes = curl(coverUrl, { headers: { Referer: cacheStore["base-v2"] + "/" } });
+ok("封面可下载", coverRes.status === 200 && coverRes.buffer.length > 1000, "HTTP " + coverRes.status + " " + coverRes.buffer.length + "B");
+const coverHead = coverRes.buffer.slice(0, 4).toString("hex");
+const plainImage =
+  coverHead.indexOf("ffd8ff") === 0 || coverHead.indexOf("89504e47") === 0 ||
+  coverHead === "47494638" || coverRes.buffer.slice(8, 12).toString() === "WEBP";
+console.log("      封面原始字节魔数=" + coverHead + (plainImage ? "（明文图，无需解密）" : "（密文，走 coverDecrypt）"));
+if (!plainImage) {
+  const rule = mod.coverDecrypt(coverUrl);
+  ok("coverDecrypt 给了规则", !!rule && rule.type === "aes-cbc", JSON.stringify(rule));
+  if (rule) {
+    const piv = crypto.createDecipheriv(
+      "aes-" + Buffer.from(rule.key, "hex").length * 8 + "-cbc",
+      Buffer.from(rule.key, "hex"),
+      Buffer.from(rule.iv, "hex")
+    );
+    let decoded = null;
+    try {
+      decoded = Buffer.concat([piv.update(coverRes.buffer), piv.final()]);
+    } catch (error) {
+      decoded = null;
+    }
+    const head = decoded ? decoded.slice(0, 4).toString("hex") : "";
+    const isImage =
+      !!decoded && (head.indexOf("ffd8ff") === 0 || head.indexOf("89504e47") === 0 || head === "47494638");
+    ok("按规则解密后是真图片", isImage, decoded ? "解出 " + decoded.length + "B 魔数=" + head : "解密失败");
+    if (isImage) {
+      fs.writeFileSync(path.join(os.tmpdir(), "hg-cover-check.jpg"), decoded);
+      console.log("      预览文件：" + path.join(os.tmpdir(), "hg-cover-check.jpg"));
+    }
+  }
+}
 
 console.log("--- catalogPage(最近上新) ---");
 const newest = mod.catalogPage(1, "newest");
