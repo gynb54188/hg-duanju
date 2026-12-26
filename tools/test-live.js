@@ -8,6 +8,8 @@ const path = require("path");
 const UA =
   "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
+const cacheStore = {};
+
 function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
@@ -32,41 +34,51 @@ function curl(url, options) {
   return { status: status, buffer: buffer, body: buffer.toString("utf8") };
 }
 
-const host = {
-  source: "hg-duanju",
-  dramaId: (sourceId) => "hg-duanju:" + sourceId,
-  chapterId: (sourceId, key) => "hg-duanju:" + sourceId + ":" + key,
-  fetch: (request) => {
-    const response = curl(request.url, request);
-    const accepted = (request.acceptStatus || []).indexOf(response.status) >= 0;
-    if (response.status >= 400 && !accepted) {
-      throw Object.assign(new Error("HTTP " + response.status + " " + request.url), {
-        status: response.status,
-        body: response.body,
-      });
-    }
-    return response;
-  },
-  prepareWebMedia: (media, sourceName) => Object.assign({}, media, { preparedBy: sourceName }),
-  log: (message) => console.log("[module] " + message),
-};
+function makeHost() {
+  return {
+    source: "hg-duanju",
+    dramaId: (sourceId) => "hg-duanju:" + sourceId,
+    chapterId: (sourceId, key) => "hg-duanju:" + sourceId + ":" + key,
+    fetch: (request) => {
+      const response = curl(request.url, request);
+      const accepted = (request.acceptStatus || []).indexOf(response.status) >= 0;
+      if (response.status >= 400 && !accepted) {
+        throw Object.assign(new Error("HTTP " + response.status + " " + request.url), {
+          status: response.status,
+          body: response.body,
+        });
+      }
+      return response;
+    },
+    cacheGet: (key) => (Object.prototype.hasOwnProperty.call(cacheStore, key) ? cacheStore[key] : ""),
+    cacheSet: (key, value) => {
+      cacheStore[key] = value;
+    },
+    prepareWebMedia: (media, sourceName) => Object.assign({}, media, { preparedBy: sourceName }),
+    log: (message) => console.log("[module] " + message),
+  };
+}
 
 const code = fs.readFileSync(path.join(__dirname, "..", "main.js"), "utf8");
-const sandbox = { exports: {} };
-new Function("module", "exports", "host", "encodeURIComponent", "JSON", "Number", "String", "Array", "Object", "RegExp", "Error", code)(
-  sandbox,
-  sandbox.exports,
-  host,
-  encodeURIComponent,
-  JSON,
-  Number,
-  String,
-  Array,
-  Object,
-  RegExp,
-  Error
-);
-const mod = sandbox.exports;
+
+function loadModule() {
+  const sandbox = { exports: {} };
+  new Function("module", "exports", "host", "encodeURIComponent", "JSON", "Number", "String", "Array", "Object", "RegExp", "Error", "Math", code)(
+    sandbox,
+    sandbox.exports,
+    makeHost(),
+    encodeURIComponent,
+    JSON,
+    Number,
+    String,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    Math
+  );
+  return sandbox.exports;
+}
 
 let pass = 0;
 let fail = 0;
@@ -80,10 +92,33 @@ function ok(name, condition, detail) {
   }
 }
 
-console.log("--- categories ---");
+console.log("--- 冷启动：域名发现 ---");
+delete cacheStore["base-v2"];
+const mod = loadModule();
 const cats = mod.categories();
 ok("分类数量 >= 3", cats.length >= 3);
 ok("分类 id 是 route 形式", cats.every((c) => /^[a-z0-9-]+$/.test(c.id)), JSON.stringify(cats));
+ok("锁定了基础域名并写入缓存", /^https:\/\/[a-z0-9.-]+$/.test(cacheStore["base-v2"] || ""), cacheStore["base-v2"]);
+
+console.log("--- 通配子域可用性（模块的兜底依据）---");
+function randomPrefix() {
+  const letters = "abcdefghijklmnopqrstuvwxyz";
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let out = letters.charAt(Math.floor(Math.random() * letters.length));
+  for (let index = 1; index < 6; index++) {
+    out += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return out;
+}
+const randomHost = randomPrefix() + ".cauwveawp.cc";
+const randomProbe = curl("https://" + randomHost + "/api/site/categories/video");
+ok("随机子域也能返回分类", randomProbe.status === 200 && randomProbe.body.indexOf('"status":1') >= 0, randomHost);
+
+console.log("--- 缓存被污染时能自动换域名 ---");
+cacheStore["base-v2"] = "https://dead.invalid.example";
+const mod2 = loadModule();
+const cats2 = mod2.categories();
+ok("跳过死域名后仍拿到分类", cats2.length >= 3, "缓存被改写为 " + cacheStore["base-v2"]);
 
 console.log("--- catalogPage(全部) ---");
 const all = mod.catalogPage(1, "");
@@ -127,6 +162,7 @@ console.log("--- resolveMedia ---");
 const media = mod.resolveMedia({ dramaId: detail.drama.id, chapter: detail.chapters[0], index: 1 });
 ok("播放地址是 m3u8", /\.m3u8/.test(media.url), media.url.slice(0, 70));
 ok("过了 prepareWebMedia", media.preparedBy === "黄果短剧");
+ok("referer 指向当前域名", (media.referer || "").indexOf(cacheStore["base-v2"]) === 0, media.referer);
 const playlist = curl(media.url);
 ok("m3u8 可下载", playlist.status === 200 && playlist.body.indexOf("#EXTM3U") >= 0, "长度=" + playlist.body.length);
 ok("是 AES-128 加密", playlist.body.indexOf("EXT-X-KEY") >= 0 && playlist.body.indexOf("AES-128") >= 0);
