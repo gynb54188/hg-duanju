@@ -85,6 +85,7 @@ function freshCache() {
   delete cacheStore["base-v2"];
   delete cacheStore["cats-v3"];
   delete cacheStore["rank-hot"];
+  delete cacheStore["tags-v1"];
 }
 
 let pass = 0;
@@ -213,11 +214,40 @@ ok(
   tagSecond.items.length > 0 && tagSecond.items[0].sourceId !== tagFirst.items[0].sourceId,
   tagFirst.items[0].sourceId + " -> " + (tagSecond.items[0] && tagSecond.items[0].sourceId)
 );
-const tagLast = mod.catalogPage(44, "tag-dushi");
-ok("标签频道末页 hasMore 为 false", tagLast.hasMore === false, tagLast.items.length + " 条");
-ok("标签频道末页仍有内容", tagLast.items.length > 0);
+// 末页页数跟着接口的 size 走（模块用 fetchSize=36 多取再过滤），不写死
+const tagMeta = JSON.parse(
+  curl(cacheStore["base-v2"] + "/api/videos/tag/" + encodeURIComponent("都市") + "?page=1&size=36").body
+).data.pagination;
+const tagLast = mod.catalogPage(tagMeta.pages, "tag-dushi");
+ok("标签频道末页 hasMore 为 false", tagLast.hasMore === false, "第 " + tagMeta.pages + " 页，" + tagLast.items.length + " 条");
+ok("标签频道末页仍有内容", tagLast.items.length > 0, "总 " + tagMeta.total + " 部");
 expectThrow("非法标签频道抛错", () => mod.catalogPage(1, "tag-nosuchslug"));
 ok("validCategory 接受标签频道", mod.validCategory("tag-dushi") === true);
+
+console.log("--- 屏蔽「男同」（模块侧过滤，站点没有这个开关）---");
+// 「男同」在 /api/tags 的 gyk 分类下，/api/videos/tag/男同 共 315 部；
+// 列表接口的 tags 是字符串数组，直接按名字命中后整条丢掉。
+const hasNantong = (item) => (item.tags || []).indexOf("男同") >= 0;
+let blockChecked = 0;
+let blockLeaked = 0;
+for (const entry of cats) {
+  const result = mod.catalogPage(1, entry.id);
+  blockChecked += result.items.length;
+  blockLeaked += result.items.filter(hasNantong).length;
+}
+ok("全部频道首页无「男同」", blockLeaked === 0, "扫描 " + blockChecked + " 条，漏出 " + blockLeaked + " 条");
+let deepChecked = 0;
+let deepLeaked = 0;
+for (let deepPage = 1; deepPage <= 4; deepPage++) {
+  const deep = mod.catalogPage(deepPage, "newest");
+  deepChecked += deep.items.length;
+  deepLeaked += deep.items.filter(hasNantong).length;
+}
+ok("最近上新翻 4 页无「男同」", deepLeaked === 0, "扫描 " + deepChecked + " 条");
+ok("过滤后首页仍满 24 条", mod.catalogPage(1, "").items.length === 24, mod.catalogPage(1, "").items.length + " 条");
+ok("过滤后标签频道仍满 24 条", mod.catalogPage(1, "tag-dushi").items.length === 24);
+const blockedSearch = mod.search(1, "男");
+ok("搜索也被过滤", blockedSearch.items.filter(hasNantong).length === 0, "命中 " + blockedSearch.items.length + " 条");
 
 console.log("--- catalogPage(最近上新) ---");
 const newest = mod.catalogPage(1, "newest");
