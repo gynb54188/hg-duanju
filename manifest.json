@@ -1,0 +1,14 @@
+{
+  "id": "hg-duanju",
+  "name": "黄果短剧",
+  "version": "1.0.0",
+  "description": "黄果短剧镜像站 · 分类 · 搜索 · 详情 · 播放",
+  "runtime": "js",
+  "api": 1,
+  "adult": true,
+  "hosts": ["*.cauwveawp.cc", "cauwveawp.cc"],
+  "capabilities": ["search"],
+  "baseUrl": "https://sfvq.cauwveawp.cc",
+  "noHostRotation": true,
+  "allowEmptyCatalog": true
+}
