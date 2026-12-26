@@ -1,15 +1,17 @@
-// 黄果短剧站源模块 v1.1
-// 站点是前后端分离的，全部数据走 JSON 接口，不做 HTML 解析：
-//   /api/site/categories/video                    分类
-//   /api/videos?sort=hot&page=&size=              全部
-//   /api/videos/category/<route>?sort=hot&page=   分类（route 如 ai-duanju）
-//   /api/search?q=&page=&size=                    搜索
-//   /api/videos/<id>                              详情（含 episodes）
-//   POST /api/videos/<id>/episodes/<ep>/playback  播放地址（m3u8，AES-128）
+// 黄果短剧站源模块 v1.2
+// 站点前后端分离，全部数据走 JSON 接口，不做 HTML 解析。
+// 频道体系对齐网页主导航（首页 / 黄果原创 / AI短剧 / AI漫剧 / 专题 / 排行榜）：
+//   首页        /api/videos?sort=hot                        （网页「热播短剧」区块同一套数据）
+//   黄果原创    /api/videos?is_original=1&sort=new          （网页「黄果原创」区块同一套数据）
+//   AI短剧      /api/videos/category/ai-duanju
+//   AI漫剧      /api/videos/category/ai-manju
+//   最近上新    /api/videos?sort=new                        （网页「最近上新」区块同一套数据）
+//   当前最热    /api/videos?sort=hot
+//   排行榜      /api/ranks/hot                              （扁平 20 条，带 rank/metric）
+// 专题（/api/topics）是专辑级数据，没有剧列表接口，不放进频道。
 //
-// 域名策略：站点在任意子域下都能服务（通配 DNS + 通配站点），前缀每会话随机；
-// 父域会整体轮换。所以不写死某一个域名，而是按「缓存 → 已知 → 各父域随机前缀」顺序探测，
-// 第一个能返回分类的作为本次基础域名，并写入宿主缓存，6 小时内不再探测。
+// 域名策略：站点在任意子域下都服务（通配 DNS + 通配站点），前缀每会话随机；
+// 父域会整体轮换。按「缓存 → 已知 → 各父域随机前缀」探测，6 小时内不再探。
 
 const SITE = {
   name: "黄果短剧",
@@ -22,7 +24,7 @@ const SITE = {
 // 已知可用站点（首选，实测可用）
 const KNOWN_HOSTS = ["https://sfvq.cauwveawp.cc"];
 
-// 父域列表：站点换父域时，在这里加一条，并在 manifest.json 的 hosts 加一条通配
+// 父域列表：站点换父域时在这里加一条，并在 manifest.json 的 hosts 加一条通配
 const APEXES = ["cauwveawp.cc", "lbvrhyir.cc", "xxbgwypx.cc", "ediayikma.cc", "agdkczeyx.cc"];
 
 // 每个父域先试这两个已知前缀，再试随机前缀（站点接受任意子域）
@@ -30,15 +32,33 @@ const SEED_PREFIXES = ["sfvq", "thu"];
 
 const BASE_CACHE_KEY = "base-v2";
 const BASE_CACHE_TTL = 6 * 60 * 60 * 1000;
+const CAT_CACHE_KEY = "cats-v3";
+const CAT_CACHE_TTL = 12 * 60 * 60 * 1000;
+const RANK_CACHE_KEY = "rank-hot";
+const RANK_CACHE_TTL = 10 * 60 * 1000;
+const RANK_PAGE_SIZE = 20;
 const PROBE_ATTEMPTS = 10;
 
-// 接口拉不到分类时的兜底（route 取自站点分类表）
-const FALLBACK_CATEGORIES = [
-  { id: "ai-duanju", name: "短剧" },
-  { id: "ai-manju", name: "漫剧" },
-  { id: "ai-huanlian", name: "AI换脸" },
-  { id: "ai-mogai", name: "AI魔改" },
+// 频道顺序贴近网页：首页 → 黄果原创 → AI 类目（接口动态） → 最近上新 → 当前最热 → 排行榜
+const HEAD_CHANNELS = [
+  { id: "", name: "首页" },
+  { id: "original", name: "黄果原创" },
 ];
+const TAIL_CHANNELS = [
+  { id: "newest", name: "最近上新" },
+  { id: "hottest", name: "当前最热" },
+  { id: "ranks", name: "排行榜" },
+];
+// 类目接口全部失败时的兜底（route 取自站点类目表）
+const FALLBACK_DYNAMIC = [
+  { id: "ai-duanju", name: "AI短剧" },
+  { id: "ai-manju", name: "AI漫剧" },
+];
+// 接口 name 是「短剧」「漫剧」，网页导航显示「AI短剧」「AI漫剧」，这里对齐网页
+const CATEGORY_LABELS = {
+  "ai-duanju": "AI短剧",
+  "ai-manju": "AI漫剧",
+};
 
 let activeBase = "";
 
@@ -138,7 +158,7 @@ function requestJson(base, path, options) {
       "User-Agent": SITE.userAgent,
     },
     timeoutMs: 15000,
-    // 分类/剧集被下线时站点返回 410 + JSON，按正常响应取回再判断
+    // 类目/剧集被下线时站点返回 410 + JSON，按正常响应取回再判断
     acceptStatus: [404, 410],
   };
   if (options.body) {
@@ -205,8 +225,19 @@ function tagNames(row) {
   return names;
 }
 
+function badgeOf(row) {
+  const badges = [];
+  if (row.is_original) {
+    badges.push("原创");
+  }
+  if (row.is_finished) {
+    badges.push("完结");
+  }
+  return badges.join(" · ");
+}
+
 function toDrama(row) {
-  const sourceId = String(row.id);
+  const sourceId = String(row.id === undefined ? row.video_id : row.id);
   const title = truncate(row.title || row.name || "", 120) || SITE.name + " " + sourceId;
   const intro = truncate(row.description || "", 2000);
   const episodes = row.total_episodes || row.episode_count || 0;
@@ -222,7 +253,7 @@ function toDrama(row) {
     totalEpisode: episodes,
     tags: tagNames(row),
     releaseStatus: row.is_finished ? "finished" : "ongoing",
-    badge: row.is_finished ? "完结" : "",
+    badge: badgeOf(row),
   };
   if (row.score) {
     drama.score = String(row.score);
@@ -250,30 +281,151 @@ function validCategory(category) {
   return /^[a-z0-9][a-z0-9-]{0,31}$/.test(category);
 }
 
-function categories() {
+// 已下线的类目点进去是空的，网页导航也不显示，这里探测一次并缓存结果
+function categoryAlive(base, route) {
+  try {
+    const response = host.fetch({
+      url: base + "/api/videos/category/" + encodeURIComponent(route) + "?page=1&size=1",
+      headers: {
+        Accept: "application/json",
+        Referer: base + "/",
+        "User-Agent": SITE.userAgent,
+      },
+      timeoutMs: 8000,
+      acceptStatus: [404, 410],
+    });
+    const payload = JSON.parse(response.body);
+    if (!payload || payload.status !== 1) {
+      return false;
+    }
+    const data = payload.data || {};
+    return (data.items || []).length > 0;
+  } catch (failure) {
+    return false;
+  }
+}
+
+function readCachedCategories() {
+  try {
+    const raw = host.cacheGet(CAT_CACHE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(String(raw));
+    return parsed && parsed.length > 0 ? parsed : null;
+  } catch (failure) {
+    return null;
+  }
+}
+
+function dynamicCategories(base) {
+  const cached = readCachedCategories();
+  if (cached) {
+    return cached;
+  }
   let items = null;
   try {
     const data = callApi("/api/site/categories/video");
     items = data && data.items ? data.items : null;
   } catch (failure) {
-    host.log("分类接口失败：" + failure.message);
-    if (!activeBase) {
-      return FALLBACK_CATEGORIES;
-    }
+    host.log("类目接口失败：" + failure.message);
   }
   if (!items || items.length === 0) {
-    return FALLBACK_CATEGORIES;
+    return FALLBACK_DYNAMIC;
   }
   items = items.slice().sort((left, right) => (left.sort || 0) - (right.sort || 0));
-  const result = [];
-  for (const entry of items) {
+  const alive = [];
+  const limit = Math.min(items.length, 8);
+  for (let index = 0; index < limit; index++) {
+    const entry = items[index];
     const id = entry.route || (entry.id === undefined ? "" : String(entry.id));
     if (id === "" || !entry.name) {
       continue;
     }
-    result.push({ id: id, name: entry.name });
+    if (categoryAlive(base, id)) {
+      alive.push({ id: id, name: CATEGORY_LABELS[id] || entry.name });
+    } else {
+      host.log("类目 " + id + " 无内容，已跳过");
+    }
   }
-  return result.length > 0 ? result : FALLBACK_CATEGORIES;
+  const result = alive.length > 0 ? alive : FALLBACK_DYNAMIC;
+  try {
+    host.cacheSet(CAT_CACHE_KEY, JSON.stringify(result), CAT_CACHE_TTL);
+  } catch (failure) {
+    // 缓存失败不影响使用
+  }
+  return result;
+}
+
+function categories() {
+  const base = resolveBase();
+  const result = [];
+  for (const channel of HEAD_CHANNELS) {
+    result.push({ id: channel.id, name: channel.name });
+  }
+  for (const entry of dynamicCategories(base)) {
+    result.push({ id: entry.id, name: entry.name });
+  }
+  for (const channel of TAIL_CHANNELS) {
+    result.push({ id: channel.id, name: channel.name });
+  }
+  return result;
+}
+
+// 排行榜是整体一次返回（约 20 条），本地切片分页并缓存 10 分钟
+function rankList() {
+  try {
+    const raw = host.cacheGet(RANK_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(String(raw));
+      if (parsed && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch (failure) {
+    // 忽略坏缓存
+  }
+  const data = callApi("/api/ranks/hot") || {};
+  const rows = data.items || [];
+  const list = [];
+  for (const row of rows) {
+    if (!row || !row.video_id) {
+      continue;
+    }
+    const drama = toDrama({
+      id: row.video_id,
+      title: row.title,
+      cover: row.cover,
+      episode_count: row.episode_count,
+      is_finished: row.is_finished,
+      tags: row.tags,
+      score: row.score,
+    });
+    drama.badge = "No." + (row.rank || list.length + 1);
+    drama.intro = (row.metric_label || "热度") + " " + (row.metric_value || 0);
+    drama.desc = drama.intro;
+    drama.heat = row.metric_value ? String(row.metric_value) : drama.heat;
+    list.push(drama);
+  }
+  try {
+    host.cacheSet(RANK_CACHE_KEY, JSON.stringify(list), RANK_CACHE_TTL);
+  } catch (failure) {
+    // 缓存失败不影响使用
+  }
+  return list;
+}
+
+function catalogPath(page, category) {
+  if (category === "newest") {
+    return "/api/videos?sort=new&page=" + page + "&size=" + SITE.pageSize;
+  }
+  if (category === "original") {
+    return "/api/videos?is_original=1&sort=new&page=" + page + "&size=" + SITE.pageSize;
+  }
+  if (category === "" || category === "hottest") {
+    return "/api/videos?sort=hot&page=" + page + "&size=" + SITE.pageSize;
+  }
+  return "/api/videos/category/" + encodeURIComponent(category) + "?sort=hot&page=" + page + "&size=" + SITE.pageSize;
 }
 
 function catalogPage(page, category) {
@@ -283,10 +435,15 @@ function catalogPage(page, category) {
   if (!validCategory(category)) {
     throw new Error(SITE.name + "分类无效");
   }
-  const path = category
-    ? "/api/videos/category/" + encodeURIComponent(category) + "?sort=hot&page=" + page + "&size=" + SITE.pageSize
-    : "/api/videos?sort=hot&page=" + page + "&size=" + SITE.pageSize;
-  const data = callApi(path) || {};
+  if (category === "ranks") {
+    const all = rankList();
+    const start = (page - 1) * RANK_PAGE_SIZE;
+    return {
+      items: all.slice(start, start + RANK_PAGE_SIZE),
+      hasMore: start + RANK_PAGE_SIZE < all.length,
+    };
+  }
+  const data = callApi(catalogPath(page, category)) || {};
   const rows = data.items || [];
   const items = [];
   for (const row of rows) {
