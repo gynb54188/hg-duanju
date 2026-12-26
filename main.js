@@ -1,4 +1,4 @@
-// 黄果短剧站源模块 v1.3
+// 黄果短剧站源模块 v1.4
 // 站点前后端分离，全部数据走 JSON 接口，不做 HTML 解析。
 // 频道体系对齐网页主导航（首页 / 黄果原创 / AI短剧 / AI漫剧 / 专题 / 排行榜）：
 //   首页        /api/videos?sort=hot                        （网页「热播短剧」区块同一套数据）
@@ -14,7 +14,8 @@
 // 父域会整体轮换。按「缓存 → 已知 → 各父域随机前缀」探测，6 小时内不再探。
 //
 // v1.3：图床改为 AES-128-CBC 密文输出，封面靠导出的 coverDecrypt 交给宿主本地解，
-// 同时剥掉封面 URL 上每次不同的 auth_key，让宿主封面缓存能命中。
+//       同时剥掉封面 URL 上每次不同的 auth_key，让宿主封面缓存能命中。
+// v1.4：标签频道，网页 /tag/<slug>/ 的每个标签变成频道 tab。
 
 const SITE = {
   name: "黄果短剧",
@@ -41,6 +42,9 @@ const RANK_CACHE_KEY = "rank-hot";
 const RANK_CACHE_TTL = 10 * 60 * 1000;
 const RANK_PAGE_SIZE = 20;
 const PROBE_ATTEMPTS = 10;
+const TAG_CACHE_KEY = "tags-v1";
+const TAG_CACHE_TTL = 12 * 60 * 60 * 1000;
+const TAG_PREFIX = "tag-";
 
 // 频道顺序贴近网页：首页 → 黄果原创 → AI 类目（接口动态） → 最近上新 → 当前最热 → 排行榜
 const HEAD_CHANNELS = [
@@ -391,6 +395,56 @@ function dynamicCategories(base) {
   return result;
 }
 
+// ---- 标签频道（网页 /tag/<slug>/ 的对应实现）----
+// 接口是 GET /api/videos/tag/<标签中文名>，注意参数是中文名：
+// 传 slug（dushi）或数字 id（58）都返回 items:[] total:0，只有传「都市」才出数据。
+const TAG_CATEGORY_CODES = ["djtc", "jiakong", "nanpin", "nvpin"];
+
+function tagChannels() {
+  try {
+    const raw = host.cacheGet(TAG_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(String(raw));
+      if (parsed && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch (failure) {
+    // 坏缓存忽略
+  }
+  const data = callApi("/api/tags");
+  const groups = (data && data.categories) || [];
+  const list = [];
+  for (const group of groups) {
+    if (TAG_CATEGORY_CODES.indexOf(group.code) < 0) {
+      continue;
+    }
+    const rows = (group.tags || []).slice();
+    rows.sort((left, right) => (right.hot_score || 0) - (left.hot_score || 0));
+    for (const row of rows) {
+      if (!row.slug || !row.name) {
+        continue;
+      }
+      list.push({ id: TAG_PREFIX + row.slug, name: row.name });
+    }
+  }
+  try {
+    host.cacheSet(TAG_CACHE_KEY, JSON.stringify(list), TAG_CACHE_TTL);
+  } catch (failure) {
+    // 缓存失败不影响使用
+  }
+  return list;
+}
+
+function tagNameOf(category) {
+  for (const tag of tagChannels()) {
+    if (tag.id === category) {
+      return tag.name;
+    }
+  }
+  return "";
+}
+
 function categories() {
   const base = resolveBase();
   const result = [];
@@ -402,6 +456,14 @@ function categories() {
   }
   for (const channel of TAIL_CHANNELS) {
     result.push({ id: channel.id, name: channel.name });
+  }
+  // 标签频道放最后，不打乱已有频道顺序
+  try {
+    for (const tag of tagChannels()) {
+      result.push({ id: tag.id, name: "#" + tag.name });
+    }
+  } catch (failure) {
+    host.log("标签频道获取失败：" + failure.message);
   }
   return result;
 }
@@ -468,6 +530,23 @@ function catalogPage(page, category) {
   }
   if (!validCategory(category)) {
     throw new Error(SITE.name + "分类无效");
+  }
+  if (category.indexOf(TAG_PREFIX) === 0) {
+    const tag = tagNameOf(category);
+    if (tag === "") {
+      throw new Error(SITE.name + "标签不存在，请刷新频道");
+    }
+    const tagPath =
+      "/api/videos/tag/" + encodeURIComponent(tag) + "?page=" + page + "&size=" + SITE.pageSize;
+    const tagData = callApi(tagPath) || {};
+    const tagRows = tagData.items || [];
+    const tagItems = [];
+    for (const row of tagRows) {
+      tagItems.push(toDrama(row));
+    }
+    const pagination = tagData.pagination || {};
+    const pages = Number(pagination.pages || 0);
+    return { items: tagItems, hasMore: pages > 0 ? page < pages : tagItems.length >= SITE.pageSize };
   }
   if (category === "ranks") {
     const all = rankList();
